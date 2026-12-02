@@ -55,14 +55,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (message.desktopNotify !== false) {
-      const cardLabel = [message.cardSerial, message.cardName].filter(Boolean).join(' · ') || `${rarity} 卡牌`;
+      const scoreText = Number(message.cardScore) > 0 ? `${message.cardScore}分` : '';
+      const cardLabel =
+        [message.cardSerial, message.cardName, scoreText].filter(Boolean).join(' · ') ||
+        `${rarity} 卡牌`;
+      const title =
+        message.matchReason === 'score'
+          ? `🎉 100B Cards 抽到高分卡 (${rarity} · ${scoreText})！`
+          : `🎉 100B Cards 抽到 ${rarity}！`;
       const notificationId = `100bcards-card-${Date.now()}`;
       chrome.notifications.create(
         notificationId,
         {
           type: 'basic',
           iconUrl: chrome.runtime.getURL('icons/icon128.png'),
-          title: `🎉 100B Cards 抽到 ${rarity}！`,
+          title,
           message: `${cardLabel}（已为你暂停自动抽卡，点击返回查看）`,
           priority: 2,
           requireInteraction: true,
@@ -75,6 +82,29 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       );
     }
 
+    sendResponse({ ok: true });
+    return;
+  }
+
+  if (message.type === 'TEST_NOTIFY') {
+    const tabId = sender.tab?.id;
+    const windowId = sender.tab?.windowId;
+    const notificationId = `100bcards-test-${Date.now()}`;
+    chrome.notifications.create(
+      notificationId,
+      {
+        type: 'basic',
+        iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+        title: '🔔 100B Cards 提醒测试正常',
+        message: '后台抽到目标卡牌时，你会看到类似这条桌面通知，点击即可切回游戏页。',
+        priority: 1,
+      },
+      () => {
+        if (typeof tabId === 'number') {
+          saveNotificationTab(notificationId, { tabId, windowId });
+        }
+      }
+    );
     sendResponse({ ok: true });
     return;
   }

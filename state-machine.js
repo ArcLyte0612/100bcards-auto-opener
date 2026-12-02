@@ -3,6 +3,7 @@
 
   const ALL_RARITIES = ['N', 'R', 'SR', 'SSR', 'UR'];
   const DEFAULT_STOP_RARITIES = ['UR'];
+  const DEFAULT_STOP_MIN_SCORE = 90;
 
   function normalizeStopRarities(input) {
     if (!Array.isArray(input)) {
@@ -17,6 +18,43 @@
       }
     }
     return ALL_RARITIES.filter((rarity) => picked.has(rarity));
+  }
+
+  function normalizeMinScore(input) {
+    if (input === null || input === undefined || input === '') {
+      return DEFAULT_STOP_MIN_SCORE;
+    }
+    const num = Number(input);
+    if (!Number.isFinite(num)) {
+      return DEFAULT_STOP_MIN_SCORE;
+    }
+    const rounded = Math.round(num);
+    if (rounded < 1) return 1;
+    if (rounded > 100) return 100;
+    return rounded;
+  }
+
+  function evaluateCardMatch(card, runtime) {
+    if (!card || !runtime) {
+      return { matched: false, reason: null };
+    }
+    const stopRarities = normalizeStopRarities(runtime.stopRarities);
+    const rarityMatched = Boolean(card.cardRarity && stopRarities.includes(card.cardRarity));
+
+    const minScore = normalizeMinScore(runtime.stopMinScore);
+    const score = Number(card.cardScore) || 0;
+    const scoreMatched = Boolean(runtime.stopScoreEnabled && score >= minScore);
+
+    if (rarityMatched && scoreMatched) {
+      return { matched: true, reason: 'both' };
+    }
+    if (rarityMatched) {
+      return { matched: true, reason: 'rarity' };
+    }
+    if (scoreMatched) {
+      return { matched: true, reason: 'score' };
+    }
+    return { matched: false, reason: null };
   }
 
   function parsePositiveInt(text) {
@@ -42,8 +80,11 @@
   function createDefaultRuntime() {
     return {
       running: false,
+      preferBaseBatch: true,
       autoFavoriteUr: true,
       stopRarities: DEFAULT_STOP_RARITIES.slice(),
+      stopScoreEnabled: false,
+      stopMinScore: DEFAULT_STOP_MIN_SCORE,
       acknowledgedUrKey: null,
       lastMarketCheckAt: 0,
       badgeSkipUntil: 0,
@@ -72,21 +113,30 @@
         return { type: 'WAIT', statusText: '正在查看图鉴卡牌，返回主页后继续' };
       }
 
-      const stopRarities = normalizeStopRarities(runtime.stopRarities);
-      const isStopRarity = Boolean(snapshot.cardRarity && stopRarities.includes(snapshot.cardRarity));
+      const match = evaluateCardMatch(snapshot, runtime);
 
-      if (isStopRarity && snapshot.cardKey !== runtime.acknowledgedUrKey) {
+      if (match.matched && snapshot.cardKey !== runtime.acknowledgedUrKey) {
         const shouldFavorite = Boolean(
           runtime.autoFavoriteUr && snapshot.canFavorite && !snapshot.cardFavorited
         );
+        const rarityText = snapshot.cardRarity || '目标';
+        const scoreNum = Number(snapshot.cardScore) || 0;
+        const statusText =
+          match.reason === 'score'
+            ? `🎉 抽到高分卡 (${rarityText} · ${scoreNum}分)！已暂停`
+            : match.reason === 'both'
+              ? `🎉 抽到 ${rarityText} 高分卡 (${scoreNum}分)！已暂停`
+              : `🎉 抽到 ${rarityText}！已暂停等待查看`;
         return {
           type: 'PAUSE_FOR_UR',
           shouldFavorite,
-          cardRarity: snapshot.cardRarity,
-          cardKey: snapshot.cardKey || snapshot.cardRarity,
+          matchReason: match.reason,
+          cardRarity: snapshot.cardRarity || 'UR',
+          cardScore: scoreNum,
+          cardKey: snapshot.cardKey || rarityText,
           cardName: snapshot.cardName || '未知卡牌',
           cardSerial: snapshot.cardSerial || '',
-          statusText: `🎉 抽到 ${snapshot.cardRarity}！已暂停等待查看`,
+          statusText,
         };
       }
 
@@ -173,6 +223,11 @@
         }
       }
 
+      if (runtime.preferBaseBatch !== false && snapshot.hasBaseBatchButton) {
+        const count = snapshot.pileCount > 0 ? ` (×${snapshot.pileCount})` : '';
+        return { type: 'OPEN_BASE_BATCH', statusText: `点击基础包连抽${count}` };
+      }
+
       if (snapshot.hasPacks) {
         const count = snapshot.pileCount > 0 ? ` (×${snapshot.pileCount})` : '';
         return { type: 'OPEN_PACK', statusText: `点击开包${count}` };
@@ -203,6 +258,8 @@
   const api = {
     ALL_RARITIES,
     normalizeStopRarities,
+    normalizeMinScore,
+    evaluateCardMatch,
     decideNextAction,
     createDefaultRuntime,
     parsePositiveInt,

@@ -14,14 +14,19 @@
   const FAST_STYLE_ID = 'cards-auto-fast-css';
   const TICK_INTERVAL_MS = 280;
   const ACTION_COOLDOWN_MS = 380;
+  const MAX_HIT_HISTORY = 30;
 
   const settings = {
+    preferBaseBatch: true,
     stopRarities: ['UR'],
+    stopScoreEnabled: false,
+    stopMinScore: 90,
     autoFavoriteUr: true,
     soundUr: true,
     desktopNotifyUr: true,
     fastMode: false,
     collapsed: false,
+    historyOpen: false,
   };
 
   const runtime = SM.createDefaultRuntime();
@@ -34,20 +39,36 @@
     claimedAnyInMarketVisit: false,
     marketNoTimerSince: null,
     lastActionAt: 0,
-    lastSkippedCardKey: null,
-    activeUr: null, // { cardKey, cardName, cardSerial }
+    lastSeenCardKey: null,
+    lastObservedHomeCount: null,
+    inBatchDraw: false,
+    caughtKeys: new Set(),
+    activeUr: null, // { cardRarity, cardKey, cardName, cardSerial, cardScore, matchReason, batchHitCount }
+    hitHistory: [], // newest first
     statusText: '已就绪 · 点击开始自动抽卡',
     stats: {
       packsOpened: 0,
-      cardsSkipped: 0,
+      cardsSeen: 0,
       packsClaimed: 0,
       urFound: 0,
+      rarityCounts: { N: 0, R: 0, SR: 0, SSR: 0, UR: 0 },
     },
   };
 
   let ui = null;
+  let resultObserver = null;
 
   // ---------- Storage Helpers ----------
+  function syncRuntimeFromSettings() {
+    settings.stopRarities = SM.normalizeStopRarities(settings.stopRarities);
+    settings.stopMinScore = SM.normalizeMinScore(settings.stopMinScore);
+    runtime.preferBaseBatch = settings.preferBaseBatch !== false;
+    runtime.autoFavoriteUr = Boolean(settings.autoFavoriteUr);
+    runtime.stopRarities = settings.stopRarities.slice();
+    runtime.stopScoreEnabled = Boolean(settings.stopScoreEnabled);
+    runtime.stopMinScore = settings.stopMinScore;
+  }
+
   function loadSettings() {
     return new Promise((resolve) => {
       try {
@@ -55,10 +76,8 @@
           chrome.storage.local.get(STORAGE_KEY, (data) => {
             if (data && data[STORAGE_KEY]) {
               Object.assign(settings, data[STORAGE_KEY]);
-              settings.stopRarities = SM.normalizeStopRarities(settings.stopRarities);
             }
-            runtime.autoFavoriteUr = settings.autoFavoriteUr;
-            runtime.stopRarities = settings.stopRarities.slice();
+            syncRuntimeFromSettings();
             applyFastModeCss();
             resolve();
           });
@@ -67,18 +86,14 @@
       } catch {
         // Fallback if run outside extension context.
       }
-      settings.stopRarities = SM.normalizeStopRarities(settings.stopRarities);
-      runtime.autoFavoriteUr = settings.autoFavoriteUr;
-      runtime.stopRarities = settings.stopRarities.slice();
+      syncRuntimeFromSettings();
       applyFastModeCss();
       resolve();
     });
   }
 
   function saveSettings() {
-    settings.stopRarities = SM.normalizeStopRarities(settings.stopRarities);
-    runtime.autoFavoriteUr = settings.autoFavoriteUr;
-    runtime.stopRarities = settings.stopRarities.slice();
+    syncRuntimeFromSettings();
     applyFastModeCss();
     try {
       if (typeof chrome !== 'undefined' && chrome.storage?.local) {
@@ -109,8 +124,8 @@
   }
 
   // ---------- Audio & Notification ----------
-  function playUrChime() {
-    if (!settings.soundUr) return;
+  function playUrChime(force = false) {
+    if (!force && !settings.soundUr) return;
     try {
       const AudioCtx = window.AudioContext || window.webkitAudioContext;
       if (!AudioCtx) return;
@@ -136,20 +151,35 @@
     }
   }
 
-  function notifyBackgroundUr(cardName, cardSerial, cardRarity) {
+  function notifyBackgroundUr(payload) {
     try {
       if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
         chrome.runtime.sendMessage({
           type: 'UR_FOUND',
-          cardRarity,
-          cardName,
-          cardSerial,
+          cardRarity: payload.cardRarity,
+          cardName: payload.cardName,
+          cardSerial: payload.cardSerial,
+          cardScore: payload.cardScore,
+          matchReason: payload.matchReason,
           desktopNotify: settings.desktopNotifyUr,
         });
       }
     } catch {
       // Ignore if extension context invalidated.
     }
+  }
+
+  function sendTestNotification() {
+    playUrChime(true);
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime?.sendMessage) {
+        chrome.runtime.sendMessage({ type: 'TEST_NOTIFY' });
+      }
+    } catch {
+      // Ignore outside extension context.
+    }
+    tracker.statusText = '已发送测试提示音与桌面通知';
+    updatePanelUi();
   }
 
   function clearBackgroundUrBadge() {
@@ -210,6 +240,61 @@
     }
 
     return null;
+  }
+
+  function readDisplayedCard() {
+    const isCollectionDetail = isVisible(document.getElementById('resultBack'));
+    const cardRarity = detectCardRarity();
+    const cardName = document.getElementById('personName')?.textContent?.trim() || '';
+    const cardSerial = document.querySelector('#personCard .serial')?.textContent?.trim() || '';
+    const cardScore = SM.parsePositiveInt(
+      document.querySelector('#personCard .card-score')?.textContent || ''
+    );
+    const packProgress = document.getElementById('resultProgress')?.textContent?.trim() || '';
+
+    let cardKey = null;
+    if (cardRarity && (cardSerial || cardName)) {
+      cardKey = cardSerial
+        ? `${cardSerial}|${cardName}|${cardRarity}`
+        : `${cardName}|${packProgress}|${cardRarity}`;
+    }
+
+    const favBtn = document.getElementById('favoriteButton');
+    const canFavorite = isVisible(favBtn);
+    const cardFavorited = Boolean(canFavorite && favBtn?.getAttribute('aria-pressed') === 'true');
+
+    return {
+      isCollectionDetail,
+      cardRarity,
+      cardName,
+      cardSerial,
+      cardScore,
+      packProgress,
+      cardKey,
+      canFavorite,
+      cardFavorited,
+      favBtn,
+    };
+  }
+
+  function syncOpenedPacksFromHomeCount() {
+    const homeCountStrong = document.querySelector('#homeCount strong');
+    if (!homeCountStrong) return;
+    const total = SM.parsePositiveInt(homeCountStrong.textContent || '');
+    if (total <= 0) return;
+
+    if (tracker.lastObservedHomeCount === null) {
+      tracker.lastObservedHomeCount = total;
+      return;
+    }
+
+    if (total > tracker.lastObservedHomeCount) {
+      const delta = total - tracker.lastObservedHomeCount;
+      tracker.stats.packsOpened += delta;
+      tracker.lastObservedHomeCount = total;
+    } else if (total < tracker.lastObservedHomeCount) {
+      tracker.lastObservedHomeCount = total;
+    }
   }
 
   function findAlternativeTrayPack() {
@@ -304,6 +389,133 @@
     };
   }
 
+  // ---------- Card Match & Real-Time Observer (Protects Batch Draws) ----------
+  function formatTimeShort() {
+    const d = new Date();
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    const ss = String(d.getSeconds()).padStart(2, '0');
+    return `${hh}:${mm}:${ss}`;
+  }
+
+  function recordCardObservation(card, { allowMatchTrigger }) {
+    if (!card || card.isCollectionDetail || !card.cardKey || !card.cardRarity) return;
+
+    if (card.cardKey !== tracker.lastSeenCardKey) {
+      tracker.lastSeenCardKey = card.cardKey;
+      tracker.stats.cardsSeen += 1;
+      if (Object.prototype.hasOwnProperty.call(tracker.stats.rarityCounts, card.cardRarity)) {
+        tracker.stats.rarityCounts[card.cardRarity] += 1;
+      }
+    }
+
+    if (!allowMatchTrigger || (!runtime.running && !tracker.inBatchDraw)) return;
+    if (card.cardKey === runtime.acknowledgedUrKey || tracker.caughtKeys.has(card.cardKey)) {
+      return;
+    }
+
+    const match = SM.evaluateCardMatch(card, runtime);
+    if (!match.matched) return;
+
+    const shouldFavorite = Boolean(
+      runtime.autoFavoriteUr && card.canFavorite && !card.cardFavorited
+    );
+
+    triggerMatchPause({
+      cardRarity: card.cardRarity,
+      cardKey: card.cardKey,
+      cardName: card.cardName || '未知卡牌',
+      cardSerial: card.cardSerial || '',
+      cardScore: card.cardScore || 0,
+      matchReason: match.reason,
+      shouldFavorite,
+      favBtn: card.favBtn,
+    });
+  }
+
+  function triggerMatchPause(hit) {
+    tracker.caughtKeys.add(hit.cardKey);
+    runtime.running = false;
+    tracker.stats.urFound += 1;
+
+    const prevBatchHits = tracker.activeUr ? tracker.activeUr.batchHitCount || 1 : 0;
+    tracker.activeUr = {
+      cardRarity: hit.cardRarity || 'UR',
+      cardKey: hit.cardKey,
+      cardName: hit.cardName,
+      cardSerial: hit.cardSerial,
+      cardScore: hit.cardScore || 0,
+      matchReason: hit.matchReason || 'rarity',
+      batchHitCount: prevBatchHits + 1,
+    };
+
+    tracker.hitHistory.unshift({
+      cardRarity: tracker.activeUr.cardRarity,
+      cardName: tracker.activeUr.cardName,
+      cardSerial: tracker.activeUr.cardSerial,
+      cardScore: tracker.activeUr.cardScore,
+      matchReason: tracker.activeUr.matchReason,
+      time: formatTimeShort(),
+    });
+    if (tracker.hitHistory.length > MAX_HIT_HISTORY) {
+      tracker.hitHistory.length = MAX_HIT_HISTORY;
+    }
+
+    tracker.statusText =
+      hit.matchReason === 'score'
+        ? `🎉 抽到高分卡 (${hit.cardRarity} · ${hit.cardScore}分)！已暂停`
+        : hit.matchReason === 'both'
+          ? `🎉 抽到 ${hit.cardRarity} 高分卡 (${hit.cardScore}分)！已暂停`
+          : `🎉 抽到 ${hit.cardRarity}！已暂停等待查看`;
+
+    if (hit.shouldFavorite && hit.favBtn) {
+      safeClick(hit.favBtn);
+      const targetKey = hit.cardKey;
+      setTimeout(() => {
+        const current = readDisplayedCard();
+        if (
+          current.cardKey === targetKey &&
+          current.favBtn &&
+          current.favBtn.getAttribute('aria-pressed') !== 'true'
+        ) {
+          safeClick(current.favBtn);
+        }
+      }, 420);
+    }
+
+    if (settings.collapsed) {
+      settings.collapsed = false;
+      saveSettings();
+    }
+
+    playUrChime();
+    notifyBackgroundUr(tracker.activeUr);
+    updatePanelUi();
+  }
+
+  function inspectLiveResultCard() {
+    if (detectView() !== 'result') return;
+    const card = readDisplayedCard();
+    recordCardObservation(card, { allowMatchTrigger: true });
+    updatePanelUi();
+  }
+
+  function ensureResultObserver() {
+    const resultView = document.getElementById('resultView');
+    if (!resultView || resultObserver) return;
+
+    resultObserver = new MutationObserver(() => {
+      inspectLiveResultCard();
+    });
+    resultObserver.observe(resultView, {
+      subtree: true,
+      childList: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ['class', 'hidden'],
+    });
+  }
+
   function readDomSnapshot(now) {
     const levelDialog = document.getElementById('levelDialog');
     const levelDialogBtn = levelDialog?.querySelector('button');
@@ -317,9 +529,12 @@
     );
 
     const view = detectView();
+    syncOpenedPacksFromHomeCount();
 
-    // Track view transitions
     if (view !== tracker.prevView) {
+      if (view === 'home') {
+        tracker.inBatchDraw = false;
+      }
       if (view === 'home' && tracker.prevView === 'result') {
         tracker.homeEnteredAt = now;
       }
@@ -338,28 +553,25 @@
     }
 
     // Result view data
-    const isCollectionDetail = view === 'result' && isVisible(document.getElementById('resultBack'));
-    const cardRarity = view === 'result' ? detectCardRarity() : null;
-    const cardName =
+    const card =
       view === 'result'
-        ? document.getElementById('personName')?.textContent?.trim() || ''
-        : '';
-    const cardSerial =
-      view === 'result'
-        ? document.querySelector('#personCard .serial')?.textContent?.trim() || ''
-        : '';
-    const packProgress =
-      view === 'result'
-        ? document.getElementById('resultProgress')?.textContent?.trim() || ''
-        : '';
-    const cardKey =
-      view === 'result' && cardRarity
-        ? `${cardSerial}|${cardName}|${packProgress}|${cardRarity}`
-        : null;
+        ? readDisplayedCard()
+        : {
+            isCollectionDetail: false,
+            cardRarity: null,
+            cardName: '',
+            cardSerial: '',
+            cardScore: 0,
+            packProgress: '',
+            cardKey: null,
+            canFavorite: false,
+            cardFavorited: false,
+            favBtn: null,
+          };
 
-    const favBtn = document.getElementById('favoriteButton');
-    const canFavorite = view === 'result' && isVisible(favBtn);
-    const cardFavorited = Boolean(canFavorite && favBtn?.getAttribute('aria-pressed') === 'true');
+    if (view === 'result') {
+      recordCardObservation(card, { allowMatchTrigger: false });
+    }
 
     const againBtn = document.getElementById('againButton');
     const againLabelEl = document.getElementById('againLabel');
@@ -375,6 +587,7 @@
     // Home view data
     const stage = document.getElementById('stage');
     const pouch = document.getElementById('pouch');
+    const baseBatchBtn = document.getElementById('baseBatchButton');
     const pileCount = SM.parsePositiveInt(document.getElementById('pileCount')?.textContent || '');
     const isOpening = Boolean(view === 'home' && stage?.classList.contains('opening'));
     const hasPacks = Boolean(
@@ -383,6 +596,14 @@
         !stage.classList.contains('no-packs') &&
         pileCount > 0 &&
         isVisible(pouch)
+    );
+    const hasBaseBatchButton = Boolean(
+      view === 'home' &&
+        hasPacks &&
+        baseBatchBtn &&
+        isVisible(baseBatchBtn) &&
+        !baseBatchBtn.disabled &&
+        baseBatchBtn.getAttribute('aria-disabled') !== 'true'
     );
     const altTrayPack = view === 'home' && !hasPacks ? findAlternativeTrayPack() : null;
 
@@ -409,19 +630,21 @@
       levelDialogOpen,
       userDialogOpen,
       view,
-      isCollectionDetail,
-      cardRarity,
-      cardKey,
-      cardName,
-      cardSerial,
-      cardFavorited,
-      canFavorite,
+      isCollectionDetail: card.isCollectionDetail,
+      cardRarity: card.cardRarity,
+      cardKey: card.cardKey,
+      cardName: card.cardName,
+      cardSerial: card.cardSerial,
+      cardScore: card.cardScore,
+      cardFavorited: card.cardFavorited,
+      canFavorite: card.canFavorite,
       againReady,
       againLabel,
-      packProgress,
+      packProgress: card.packProgress,
       homeEnteredAt: tracker.homeEnteredAt,
       isOpening,
       hasPacks,
+      hasBaseBatchButton,
       pileCount,
       hasAlternativeTrayPack: Boolean(altTrayPack),
       hasLevelChest,
@@ -433,12 +656,12 @@
       cooldownExpiredWithoutOffer: timerInfo.cooldownExpiredWithoutOffer,
       claimedAnyInMarketVisit: tracker.claimedAnyInMarketVisit,
       homeHadPacksBeforeMarket: tracker.homeHadPacksBeforeMarket,
-      // Keep direct refs for execution
       _refs: {
         levelDialogBtn,
-        favBtn,
+        favBtn: card.favBtn,
         againBtn,
         pouch,
+        baseBatchBtn,
         altTrayPack,
         chestBtn,
         marketBtn,
@@ -459,37 +682,24 @@
     }
 
     if (action.type === 'PAUSE_FOR_UR') {
-      runtime.running = false;
-      tracker.activeUr = {
-        cardRarity: action.cardRarity || 'UR',
-        cardKey: action.cardKey,
-        cardName: action.cardName,
-        cardSerial: action.cardSerial,
-      };
-      tracker.stats.urFound += 1;
-
-      if (action.shouldFavorite && snapshot._refs.favBtn) {
-        safeClick(snapshot._refs.favBtn);
-        setTimeout(() => {
-          const fav = document.getElementById('favoriteButton');
-          if (fav && fav.getAttribute('aria-pressed') !== 'true') {
-            safeClick(fav);
-          }
-        }, 450);
+      if (!tracker.caughtKeys.has(action.cardKey)) {
+        triggerMatchPause({
+          cardRarity: action.cardRarity || 'UR',
+          cardKey: action.cardKey,
+          cardName: action.cardName,
+          cardSerial: action.cardSerial,
+          cardScore: action.cardScore || 0,
+          matchReason: action.matchReason || 'rarity',
+          shouldFavorite: action.shouldFavorite,
+          favBtn: snapshot._refs.favBtn,
+        });
+      } else {
+        runtime.running = false;
+        updatePanelUi();
       }
-
-      if (settings.collapsed) {
-        settings.collapsed = false;
-        saveSettings();
-      }
-
-      playUrChime();
-      notifyBackgroundUr(action.cardName, action.cardSerial, tracker.activeUr.cardRarity);
-      updatePanelUi();
       return;
     }
 
-    // Throttle interactive clicks
     if (now - tracker.lastActionAt < ACTION_COOLDOWN_MS) {
       updatePanelUi();
       return;
@@ -504,10 +714,6 @@
 
       case 'CLICK_AGAIN':
         clicked = safeClick(snapshot._refs.againBtn);
-        if (clicked && snapshot.cardKey && snapshot.cardKey !== tracker.lastSkippedCardKey) {
-          tracker.lastSkippedCardKey = snapshot.cardKey;
-          tracker.stats.cardsSkipped += 1;
-        }
         break;
 
       case 'OPEN_LEVEL_CHEST':
@@ -517,9 +723,19 @@
         }
         break;
 
+      case 'OPEN_BASE_BATCH':
+        clicked = safeClick(snapshot._refs.baseBatchBtn);
+        if (clicked) {
+          tracker.inBatchDraw = true;
+          if (tracker.lastObservedHomeCount === null) {
+            tracker.stats.packsOpened += snapshot.pileCount > 0 ? snapshot.pileCount : 1;
+          }
+        }
+        break;
+
       case 'OPEN_PACK':
         clicked = safeClick(snapshot._refs.pouch);
-        if (clicked) {
+        if (clicked && tracker.lastObservedHomeCount === null) {
           tracker.stats.packsOpened += 1;
         }
         break;
@@ -567,6 +783,7 @@
 
   function tick() {
     try {
+      ensureResultObserver();
       const snapshot = readDomSnapshot(Date.now());
       const action = SM.decideNextAction(snapshot, runtime);
       executeAction(action, snapshot);
@@ -577,8 +794,13 @@
 
   // ---------- Controls ----------
   function startAutomation({ acknowledgeUr = false } = {}) {
-    if (acknowledgeUr && tracker.activeUr) {
-      runtime.acknowledgedUrKey = tracker.activeUr.cardKey;
+    if (acknowledgeUr) {
+      const currentCard = detectView() === 'result' ? readDisplayedCard() : null;
+      if (currentCard?.cardKey) {
+        runtime.acknowledgedUrKey = currentCard.cardKey;
+      } else if (tracker.activeUr?.cardKey) {
+        runtime.acknowledgedUrKey = tracker.activeUr.cardKey;
+      }
     }
     tracker.activeUr = null;
     clearBackgroundUrBadge();
@@ -604,10 +826,21 @@
 
   function resetStats() {
     tracker.stats.packsOpened = 0;
-    tracker.stats.cardsSkipped = 0;
+    tracker.stats.cardsSeen = 0;
     tracker.stats.packsClaimed = 0;
     tracker.stats.urFound = 0;
+    tracker.stats.rarityCounts = { N: 0, R: 0, SR: 0, SSR: 0, UR: 0 };
+    tracker.hitHistory = [];
+    tracker.caughtKeys.clear();
     updatePanelUi();
+  }
+
+  function escapeHtml(str) {
+    return String(str || '')
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
   }
 
   // ---------- Floating Panel UI (Shadow DOM) ----------
@@ -629,8 +862,11 @@
         }
         * { box-sizing: border-box; }
         .panel {
-          width: 264px;
-          background: rgba(15, 23, 42, 0.92);
+          width: 276px;
+          max-height: calc(100vh - 32px);
+          display: flex;
+          flex-direction: column;
+          background: rgba(15, 23, 42, 0.93);
           backdrop-filter: blur(12px);
           color: #f8fafc;
           border: 1px solid rgba(148, 163, 184, 0.22);
@@ -663,10 +899,11 @@
           display: flex;
           align-items: center;
           justify-content: space-between;
-          padding: 11px 13px 9px;
+          padding: 10px 13px 8px;
           border-bottom: 1px solid rgba(148, 163, 184, 0.14);
           cursor: grab;
           user-select: none;
+          flex-shrink: 0;
         }
         .header:active { cursor: grabbing; }
         .title-wrap {
@@ -703,7 +940,13 @@
           line-height: 1;
         }
         .icon-btn:hover { color: #f8fafc; background: rgba(148, 163, 184, 0.14); }
-        .body { padding: 11px 13px 13px; display: flex; flex-direction: column; gap: 10px; }
+        .body {
+          padding: 10px 12px 12px;
+          display: flex;
+          flex-direction: column;
+          gap: 9px;
+          overflow-y: auto;
+        }
         .ur-banner {
           display: none;
           background: linear-gradient(135deg, rgba(245, 158, 11, 0.24), rgba(234, 88, 12, 0.2));
@@ -711,11 +954,11 @@
           border-radius: 10px;
           padding: 9px 10px;
           flex-direction: column;
-          gap: 7px;
+          gap: 6px;
         }
         .ur-banner.show { display: flex; }
         .ur-title { font-size: 13px; font-weight: 700; color: #fde68a; }
-        .ur-card { font-size: 12px; color: #fffbeb; word-break: break-word; }
+        .ur-card { font-size: 12px; color: #fffbeb; word-break: break-word; line-height: 1.35; }
         .status {
           font-size: 12px;
           color: #cbd5e1;
@@ -754,10 +997,21 @@
         .btn-ghost {
           background: rgba(51, 65, 85, 0.75);
           color: #cbd5e1;
-          padding: 8px 10px;
+          padding: 7px 10px;
           font-size: 12px;
         }
         .btn-ghost:hover { color: #ffffff; }
+        .btn-mini {
+          background: rgba(51, 65, 85, 0.65);
+          color: #cbd5e1;
+          border: 1px solid rgba(148, 163, 184, 0.16);
+          border-radius: 7px;
+          padding: 4px 8px;
+          font-size: 11px;
+          font-weight: 600;
+          cursor: pointer;
+        }
+        .btn-mini:hover { color: #ffffff; border-color: rgba(148, 163, 184, 0.4); }
         .stats {
           display: grid;
           grid-template-columns: repeat(4, 1fr);
@@ -777,6 +1031,26 @@
         }
         .stat-val.gold { color: #fbbf24; }
         .stat-lbl { font-size: 10px; color: #94a3b8; margin-top: 2px; }
+        .rarity-counts {
+          display: grid;
+          grid-template-columns: repeat(5, 1fr);
+          gap: 4px;
+        }
+        .rc-pill {
+          font-size: 10px;
+          font-variant-numeric: tabular-nums;
+          text-align: center;
+          padding: 3px 2px;
+          border-radius: 6px;
+          background: rgba(30, 41, 59, 0.55);
+          color: #cbd5e1;
+        }
+        .rc-pill b { font-weight: 700; margin-right: 2px; }
+        .rc-pill[data-r="N"] b { color: #94a3b8; }
+        .rc-pill[data-r="R"] b { color: #38bdf8; }
+        .rc-pill[data-r="SR"] b { color: #c084fc; }
+        .rc-pill[data-r="SSR"] b { color: #fb923c; }
+        .rc-pill[data-r="UR"] b { color: #fbbf24; }
         .rarity-box {
           display: flex;
           flex-direction: column;
@@ -799,7 +1073,6 @@
           display: flex;
           align-items: center;
           justify-content: center;
-          gap: 2px;
           padding: 5px 2px;
           border-radius: 7px;
           border: 1px solid rgba(148, 163, 184, 0.22);
@@ -844,6 +1117,33 @@
           border-color: #fbbf24;
           color: #fef08a;
         }
+        .score-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          font-size: 12px;
+          color: #cbd5e1;
+        }
+        .score-left {
+          display: inline-flex;
+          align-items: center;
+          gap: 5px;
+          cursor: pointer;
+          user-select: none;
+        }
+        .score-input {
+          width: 48px;
+          padding: 2px 5px;
+          border-radius: 6px;
+          border: 1px solid rgba(148, 163, 184, 0.3);
+          background: rgba(15, 23, 42, 0.85);
+          color: #f8fafc;
+          font-size: 12px;
+          font-weight: 600;
+          text-align: center;
+          font-variant-numeric: tabular-nums;
+        }
         .toggles {
           display: flex;
           flex-direction: column;
@@ -860,11 +1160,71 @@
           cursor: pointer;
           user-select: none;
         }
-        .toggle input {
+        .toggle input, .score-left input[type="checkbox"] {
           accent-color: #3b82f6;
           width: 15px;
           height: 15px;
           cursor: pointer;
+        }
+        .tool-row {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 6px;
+          padding-top: 6px;
+          border-top: 1px solid rgba(148, 163, 184, 0.12);
+        }
+        .history-list {
+          display: none;
+          flex-direction: column;
+          gap: 4px;
+          max-height: 132px;
+          overflow-y: auto;
+          background: rgba(15, 23, 42, 0.55);
+          border: 1px solid rgba(148, 163, 184, 0.14);
+          border-radius: 8px;
+          padding: 6px;
+        }
+        .history-list.show { display: flex; }
+        .history-empty {
+          font-size: 11px;
+          color: #64748b;
+          text-align: center;
+          padding: 6px 0;
+        }
+        .history-item {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          font-size: 11px;
+          color: #e2e8f0;
+          padding: 3px 4px;
+          border-radius: 5px;
+          background: rgba(30, 41, 59, 0.65);
+        }
+        .h-badge {
+          font-size: 10px;
+          font-weight: 800;
+          padding: 1px 4px;
+          border-radius: 4px;
+          flex-shrink: 0;
+        }
+        .h-badge.N { background: rgba(148, 163, 184, 0.25); color: #e2e8f0; }
+        .h-badge.R { background: rgba(56, 189, 248, 0.25); color: #bae6fd; }
+        .h-badge.SR { background: rgba(192, 132, 252, 0.25); color: #e9d5ff; }
+        .h-badge.SSR { background: rgba(251, 146, 60, 0.28); color: #fed7aa; }
+        .h-badge.UR { background: rgba(251, 191, 36, 0.3); color: #fef08a; }
+        .h-name {
+          flex: 1;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+        .h-meta {
+          color: #94a3b8;
+          font-size: 10px;
+          font-variant-numeric: tabular-nums;
+          flex-shrink: 0;
         }
         .hint {
           font-size: 10px;
@@ -899,7 +1259,7 @@
 
           <div class="actions">
             <button id="toggleBtn" class="btn btn-primary" type="button">开始自动抽卡</button>
-            <button id="resetBtn" class="btn btn-ghost" type="button" title="清零本轮统计">清零</button>
+            <button id="resetBtn" class="btn btn-ghost" type="button" title="清零本轮统计与记录">清零</button>
           </div>
 
           <div class="stats">
@@ -909,7 +1269,7 @@
             </div>
             <div class="stat">
               <div id="statCards" class="stat-val">0</div>
-              <div class="stat-lbl">过卡</div>
+              <div class="stat-lbl">抽卡</div>
             </div>
             <div class="stat">
               <div id="statClaimed" class="stat-val">0</div>
@@ -921,6 +1281,14 @@
             </div>
           </div>
 
+          <div class="rarity-counts">
+            <div class="rc-pill" data-r="N"><b>N</b><span id="rcN">0</span></div>
+            <div class="rc-pill" data-r="R"><b>R</b><span id="rcR">0</span></div>
+            <div class="rc-pill" data-r="SR"><b>SR</b><span id="rcSR">0</span></div>
+            <div class="rc-pill" data-r="SSR"><b>SSR</b><span id="rcSSR">0</span></div>
+            <div class="rc-pill" data-r="UR"><b>UR</b><span id="rcUR">0</span></div>
+          </div>
+
           <div class="rarity-box">
             <div class="section-lbl">遇到以下等级暂停（可多选）</div>
             <div class="rarity-grid" id="rarityGrid">
@@ -930,9 +1298,23 @@
               <label class="rarity-chip" data-rarity="SSR"><input type="checkbox" value="SSR" />SSR</label>
               <label class="rarity-chip" data-rarity="UR"><input type="checkbox" value="UR" checked />UR</label>
             </div>
+            <div class="score-row">
+              <label class="score-left">
+                <input id="optStopScore" type="checkbox" />
+                <span>评分 ≥</span>
+              </label>
+              <div style="display:inline-flex;align-items:center;gap:4px;">
+                <input id="inputMinScore" class="score-input" type="number" min="1" max="100" value="90" />
+                <span>分暂停</span>
+              </div>
+            </div>
           </div>
 
           <div class="toggles">
+            <label class="toggle">
+              <span>基础包优先连抽</span>
+              <input id="optBaseBatch" type="checkbox" checked />
+            </label>
             <label class="toggle">
               <span>命中自动点收藏</span>
               <input id="optFavUr" type="checkbox" checked />
@@ -951,7 +1333,14 @@
             </label>
           </div>
 
-          <div id="hintText" class="hint">快捷键 Alt+Shift+A 启停 · 暂停: UR</div>
+          <div class="tool-row">
+            <button id="historyToggleBtn" class="btn-mini" type="button">命中记录 (0)</button>
+            <button id="testNotifyBtn" class="btn-mini" type="button">测试提醒</button>
+          </div>
+
+          <div id="historyList" class="history-list"></div>
+
+          <div id="hintText" class="hint">快捷键 Alt+Shift+A · 暂停: UR</div>
         </div>
       </div>
     `;
@@ -974,17 +1363,29 @@
       statCards: shadow.getElementById('statCards'),
       statClaimed: shadow.getElementById('statClaimed'),
       statUr: shadow.getElementById('statUr'),
+      rcN: shadow.getElementById('rcN'),
+      rcR: shadow.getElementById('rcR'),
+      rcSR: shadow.getElementById('rcSR'),
+      rcSSR: shadow.getElementById('rcSSR'),
+      rcUR: shadow.getElementById('rcUR'),
       rarityChips: Array.from(shadow.querySelectorAll('.rarity-chip')),
-      hintText: shadow.getElementById('hintText'),
+      optStopScore: shadow.getElementById('optStopScore'),
+      inputMinScore: shadow.getElementById('inputMinScore'),
+      optBaseBatch: shadow.getElementById('optBaseBatch'),
       optFavUr: shadow.getElementById('optFavUr'),
       optSoundUr: shadow.getElementById('optSoundUr'),
       optNotifyUr: shadow.getElementById('optNotifyUr'),
       optFastMode: shadow.getElementById('optFastMode'),
+      historyToggleBtn: shadow.getElementById('historyToggleBtn'),
+      testNotifyBtn: shadow.getElementById('testNotifyBtn'),
+      historyList: shadow.getElementById('historyList'),
+      hintText: shadow.getElementById('hintText'),
     };
 
     ui.toggleBtn.addEventListener('click', toggleAutomation);
     ui.urResumeBtn.addEventListener('click', () => startAutomation({ acknowledgeUr: true }));
     ui.resetBtn.addEventListener('click', resetStats);
+    ui.testNotifyBtn.addEventListener('click', sendTestNotification);
 
     ui.collapseBtn.addEventListener('click', () => {
       settings.collapsed = true;
@@ -994,6 +1395,12 @@
 
     ui.pill.addEventListener('click', () => {
       settings.collapsed = false;
+      saveSettings();
+      updatePanelUi();
+    });
+
+    ui.historyToggleBtn.addEventListener('click', () => {
+      settings.historyOpen = !settings.historyOpen;
       saveSettings();
       updatePanelUi();
     });
@@ -1009,6 +1416,24 @@
         saveSettings();
         updatePanelUi();
       });
+    });
+
+    ui.optStopScore.addEventListener('change', () => {
+      settings.stopScoreEnabled = ui.optStopScore.checked;
+      saveSettings();
+      updatePanelUi();
+    });
+
+    ui.inputMinScore.addEventListener('change', () => {
+      settings.stopMinScore = SM.normalizeMinScore(ui.inputMinScore.value);
+      ui.inputMinScore.value = String(settings.stopMinScore);
+      saveSettings();
+      updatePanelUi();
+    });
+
+    ui.optBaseBatch.addEventListener('change', () => {
+      settings.preferBaseBatch = ui.optBaseBatch.checked;
+      saveSettings();
     });
 
     ui.optFavUr.addEventListener('change', () => {
@@ -1031,7 +1456,7 @@
       saveSettings();
     });
 
-    // Dragging support on header so the panel never blocks anything on small screens
+    // Dragging support on header so the panel never blocks anything
     const headerEl = shadow.querySelector('.header');
     let dragState = null;
     headerEl.addEventListener('pointerdown', (e) => {
@@ -1059,6 +1484,31 @@
     updatePanelUi();
   }
 
+  function renderHitHistory() {
+    if (!ui) return;
+    ui.historyToggleBtn.textContent = `命中记录 (${tracker.hitHistory.length})`;
+    ui.historyList.classList.toggle('show', settings.historyOpen);
+    if (!settings.historyOpen) return;
+
+    if (tracker.hitHistory.length === 0) {
+      ui.historyList.innerHTML = '<div class="history-empty">暂无命中记录</div>';
+      return;
+    }
+
+    ui.historyList.innerHTML = tracker.hitHistory
+      .map((item) => {
+        const scoreTag = item.cardScore > 0 ? `${item.cardScore}分` : '';
+        const meta = [scoreTag, item.time].filter(Boolean).join(' · ');
+        const title = [item.cardSerial, item.cardName].filter(Boolean).join(' ');
+        return `<div class="history-item" title="${escapeHtml(title)}">
+          <span class="h-badge ${escapeHtml(item.cardRarity)}">${escapeHtml(item.cardRarity)}</span>
+          <span class="h-name">${escapeHtml(item.cardName || item.cardSerial || '未知卡牌')}</span>
+          <span class="h-meta">${escapeHtml(meta)}</span>
+        </div>`;
+      })
+      .join('');
+  }
+
   function updatePanelUi() {
     if (!ui) return;
 
@@ -1072,17 +1522,25 @@
     ui.statusDot.className = dotClass;
     ui.pillDot.className = dotClass;
     ui.pillText.textContent = hasUr
-      ? `抽卡助手 · 抽到 ${activeRarity}!`
+      ? `抽卡助手 · 命中 ${activeRarity}!`
       : runtime.running
         ? '抽卡助手 · 运行中'
         : '抽卡助手 · 已暂停';
 
     ui.urBanner.classList.toggle('show', hasUr);
     if (hasUr) {
-      ui.urTitle.textContent = `🎉 抽到 ${activeRarity} 卡牌！已暂停`;
-      ui.urCardText.textContent =
-        [tracker.activeUr.cardSerial, tracker.activeUr.cardName].filter(Boolean).join(' · ') ||
-        `发现 ${activeRarity} 卡牌`;
+      const hit = tracker.activeUr;
+      const batchNote = hit.batchHitCount > 1 ? `（本轮连抽命中 ${hit.batchHitCount} 张，见下方记录）` : '';
+      ui.urTitle.textContent =
+        hit.matchReason === 'score'
+          ? `🎉 抽到高分卡 (${hit.cardRarity} · ${hit.cardScore}分)！已暂停`
+          : `🎉 抽到 ${activeRarity} 卡牌！已暂停`;
+      const parts = [
+        hit.cardSerial,
+        hit.cardName,
+        hit.cardScore > 0 ? `${hit.cardScore}分` : '',
+      ].filter(Boolean);
+      ui.urCardText.textContent = (parts.join(' · ') || `发现 ${activeRarity} 卡牌`) + batchNote;
     }
 
     ui.statusText.textContent = tracker.statusText;
@@ -1090,9 +1548,15 @@
     ui.toggleBtn.classList.toggle('stop', runtime.running);
 
     ui.statPacks.textContent = String(tracker.stats.packsOpened);
-    ui.statCards.textContent = String(tracker.stats.cardsSkipped);
+    ui.statCards.textContent = String(tracker.stats.cardsSeen);
     ui.statClaimed.textContent = String(tracker.stats.packsClaimed);
     ui.statUr.textContent = String(tracker.stats.urFound);
+
+    ui.rcN.textContent = String(tracker.stats.rarityCounts.N);
+    ui.rcR.textContent = String(tracker.stats.rarityCounts.R);
+    ui.rcSR.textContent = String(tracker.stats.rarityCounts.SR);
+    ui.rcSSR.textContent = String(tracker.stats.rarityCounts.SSR);
+    ui.rcUR.textContent = String(tracker.stats.rarityCounts.UR);
 
     const stopSet = new Set(settings.stopRarities);
     ui.rarityChips.forEach((chip) => {
@@ -1103,15 +1567,30 @@
       if (input) input.checked = checked;
     });
 
-    ui.hintText.textContent =
-      settings.stopRarities.length > 0
-        ? `快捷键 Alt+Shift+A · 暂停: ${settings.stopRarities.join(' / ')}`
-        : '快捷键 Alt+Shift+A · 全速不暂停';
+    ui.optStopScore.checked = settings.stopScoreEnabled;
+    if (document.activeElement !== ui.inputMinScore) {
+      ui.inputMinScore.value = String(settings.stopMinScore);
+    }
 
+    const rules = [];
+    if (settings.stopRarities.length > 0) {
+      rules.push(settings.stopRarities.join('/'));
+    }
+    if (settings.stopScoreEnabled) {
+      rules.push(`≥${settings.stopMinScore}分`);
+    }
+    ui.hintText.textContent =
+      rules.length > 0
+        ? `Alt+Shift+A 启停 · 暂停: ${rules.join(' + ')}`
+        : 'Alt+Shift+A 启停 · 全速不暂停';
+
+    ui.optBaseBatch.checked = settings.preferBaseBatch;
     ui.optFavUr.checked = settings.autoFavoriteUr;
     ui.optSoundUr.checked = settings.soundUr;
     ui.optNotifyUr.checked = settings.desktopNotifyUr;
     ui.optFastMode.checked = settings.fastMode;
+
+    renderHitHistory();
   }
 
   // ---------- Keyboard & Extension Messaging ----------
@@ -1135,6 +1614,7 @@
   // ---------- Bootstrap ----------
   loadSettings().then(() => {
     mountPanel();
+    ensureResultObserver();
     setInterval(tick, TICK_INTERVAL_MS);
   });
 })();

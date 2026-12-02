@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "100B Cards 自动抽卡助手",
-  "version": "1.0.0",
-  "description": "自动在 100bcards.com 开包、跳过卡牌、领宝箱与商店免费卡包，支持自定义勾选遇到哪些等级（N/R/SR/SSR/UR）时自动暂停并提醒。",
+  "version": "1.2.0",
+  "description": "自动在 100bcards.com 开包、基础包连抽、跳过卡牌、领宝箱与商店免费卡包，支持按稀有度（N/R/SR/SSR/UR）与高分阈值暂停提醒及出货统计。",
   "permissions": ["storage", "notifications"],
   "background": {
     "service_worker": "background.js"

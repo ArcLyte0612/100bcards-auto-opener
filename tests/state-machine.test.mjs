@@ -11,6 +11,8 @@ const {
   isZeroTimer,
   ALL_RARITIES,
   normalizeStopRarities,
+  normalizeMinScore,
+  evaluateCardMatch,
 } = require('../state-machine.js');
 
 function makeSnapshot(overrides = {}) {
@@ -24,6 +26,7 @@ function makeSnapshot(overrides = {}) {
     cardKey: null,
     cardName: '',
     cardSerial: '',
+    cardScore: 0,
     cardFavorited: false,
     canFavorite: false,
     againReady: false,
@@ -32,6 +35,7 @@ function makeSnapshot(overrides = {}) {
     homeEnteredAt: 0,
     isOpening: false,
     hasPacks: true,
+    hasBaseBatchButton: false,
     pileCount: 5,
     hasAlternativeTrayPack: false,
     hasLevelChest: false,
@@ -127,6 +131,79 @@ test('opens current pack when home is ready and has packs', () => {
   );
   assert.equal(action.type, 'OPEN_PACK');
   assert.match(action.statusText, /7/);
+});
+
+test('prefers base batch button when available and preferBaseBatch is enabled', () => {
+  const action = decideNextAction(
+    makeSnapshot({ view: 'home', hasPacks: true, hasBaseBatchButton: true, pileCount: 5 }),
+    makeRuntime({ preferBaseBatch: true })
+  );
+  assert.equal(action.type, 'OPEN_BASE_BATCH');
+  assert.match(action.statusText, /连抽/);
+});
+
+test('falls back to single pack open when preferBaseBatch is disabled', () => {
+  const action = decideNextAction(
+    makeSnapshot({ view: 'home', hasPacks: true, hasBaseBatchButton: true, pileCount: 5 }),
+    makeRuntime({ preferBaseBatch: false })
+  );
+  assert.equal(action.type, 'OPEN_PACK');
+});
+
+test('pauses when card score meets stopMinScore threshold even if rarity is not checked', () => {
+  const highScore = decideNextAction(
+    makeSnapshot({
+      view: 'result',
+      cardRarity: 'N',
+      cardScore: 92,
+      cardKey: 'NO.900|Genius|N',
+      cardName: 'Genius',
+      cardSerial: 'NO.900',
+      canFavorite: true,
+      cardFavorited: false,
+      againReady: true,
+    }),
+    makeRuntime({ stopRarities: ['UR'], stopScoreEnabled: true, stopMinScore: 90, autoFavoriteUr: true })
+  );
+  assert.equal(highScore.type, 'PAUSE_FOR_UR');
+  assert.equal(highScore.matchReason, 'score');
+  assert.equal(highScore.cardScore, 92);
+  assert.equal(highScore.shouldFavorite, true);
+
+  const lowScore = decideNextAction(
+    makeSnapshot({
+      view: 'result',
+      cardRarity: 'N',
+      cardScore: 81,
+      cardKey: 'NO.901|Ordinary|N',
+      againReady: true,
+    }),
+    makeRuntime({ stopRarities: ['UR'], stopScoreEnabled: true, stopMinScore: 90 })
+  );
+  assert.equal(lowScore.type, 'CLICK_AGAIN');
+});
+
+test('evaluateCardMatch reports both when rarity and score both match', () => {
+  const match = evaluateCardMatch(
+    { cardRarity: 'UR', cardScore: 96 },
+    makeRuntime({ stopRarities: ['UR'], stopScoreEnabled: true, stopMinScore: 90 })
+  );
+  assert.deepEqual(match, { matched: true, reason: 'both' });
+
+  const miss = evaluateCardMatch(
+    { cardRarity: 'R', cardScore: 85 },
+    makeRuntime({ stopRarities: ['UR'], stopScoreEnabled: false, stopMinScore: 80 })
+  );
+  assert.deepEqual(miss, { matched: false, reason: null });
+});
+
+test('normalizeMinScore clamps valid numbers to 1..100 and defaults invalid values to 90', () => {
+  assert.equal(normalizeMinScore(95), 95);
+  assert.equal(normalizeMinScore('88'), 88);
+  assert.equal(normalizeMinScore(150), 100);
+  assert.equal(normalizeMinScore(0), 1);
+  assert.equal(normalizeMinScore('abc'), 90);
+  assert.equal(normalizeMinScore(null), 90);
 });
 
 test('switches to another tray pack when current pile is empty', () => {
