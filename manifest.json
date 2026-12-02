@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "100B Cards 自动抽卡助手",
+  "version": "1.0.0",
+  "description": "自动在 100bcards.com 开包、跳过卡牌、领宝箱与商店免费卡包，支持自定义勾选遇到哪些等级（N/R/SR/SSR/UR）时自动暂停并提醒。",
+  "permissions": ["storage", "notifications"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "100B Cards 自动抽卡助手",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://100bcards.com/*", "https://www.100bcards.com/*"],
+      "js": ["state-machine.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
